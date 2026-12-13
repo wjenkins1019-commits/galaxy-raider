@@ -1,0 +1,10 @@
+# backups of earlier versions (they're in git history now)
+*.before-*.py
+*.app/
+# build leftovers
+build/
+dist/
+build_log.txt
+*.spec
+__pycache__/
+.DS_Store

@@ -1,0 +1,9 @@
+GALAXY RAIDER for Mac
+
+1. Unzip this folder.
+2. Right-click "Install Galaxy Raider.command" and choose Open, then Open again
+   (macOS asks this the first time because the file came from the internet).
+3. When it says Done, double-click "Galaxy Raider" on your Desktop, or press Command+Space and type Galaxy Raider.
+
+If Python isn't installed, the installer opens the Python download page. Install it, then run the installer again.
+The first install needs the internet once. After that it plays offline.
