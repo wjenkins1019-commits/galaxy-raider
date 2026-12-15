@@ -14,6 +14,11 @@ Xbox controllers:     left stick steers, LEFT trigger = forward, RIGHT trigger =
                       A fire, B hyperspace, Y use saved power-up, LB switch,
                       Menu pause, then View to quit.
 
+Ship upgrades: every rock you smash earns credits. When you clear a level the
+HANGAR opens: up/down to pick, Enter / Space / A to buy, then choose LAUNCH
+(or press Start / B). Engines, Guns, Armor and Missile Rack each go up to level 3,
+and upgrades fit every ship in your squad. They last until the game ends.
+
 Power-up bank: shield, triple shot, rapid fire, nova blast and wingman pickups are
 saved (up to 4 of each) instead of firing off straight away. Press use to set one
 off whenever you like; a fresh pickup is selected, so one press uses it right away.
@@ -64,6 +69,20 @@ MISSILE_START = 3                  # homing missiles each player starts with
 MISSILE_MAX = 6
 BOSS_EVERY = 3                     # a mothership on levels 3, 6, 9 ...
 BOSS_POINTS = 2500
+
+# ship upgrades, bought in the hangar between levels
+ROCK_CREDITS = {3: 2, 2: 3, 1: 5}  # credits per rock smashed, by size
+BOSS_CREDITS = 150
+LEVEL_CLEAR_CREDITS = 25
+UPGRADE_MAX = 3
+UPGRADE_COSTS = (120, 250, 400)    # price of level 1, 2, 3
+UPGRADES = [
+    # key        name            what each level gives
+    ("engines", "ENGINES",      ("+20% THRUST, FASTER TURNS", "+40% THRUST, HIGHER TOP SPEED", "+60% THRUST, AFTERBURNER SPEED")),
+    ("guns",    "GUNS",         ("FIRE 15% FASTER, LONGER RANGE", "FIRE 30% FASTER, EVEN LONGER RANGE", "PERMANENT TWIN CANNONS")),
+    ("armor",   "ARMOR",        ("TAKE 1 HIT, RECHARGES IN 20s", "RECHARGES IN 10s", "TAKE 2 HITS PER LIFE")),
+    ("rack",    "MISSILE RACK", ("CARRY 8, START LEVELS WITH 4", "CARRY 10, START LEVELS WITH 5", "CARRY 12, START LEVELS WITH 6")),
+]
 
 # blue + white on black
 WHITE = (240, 248, 255)
@@ -827,6 +846,7 @@ class Ship:
     def __init__(self, color=WHITE, home=None):
         self.color = color
         self.home = V(home) if home else V(WIDTH / 2, HEIGHT / 2)
+        self.thrust_mult = self.turn_mult = self.speed_mult = 1.0   # raised by engine upgrades
         self.reset()
 
     def reset(self):
@@ -853,17 +873,18 @@ class Ship:
         return [nose, left, back, right]
 
     def update(self, dt, turn, thrust):
-        self.angle += turn * SHIP_TURN_SPEED * dt
+        self.angle += turn * SHIP_TURN_SPEED * self.turn_mult * dt
         self.bank += (turn * 0.5 - self.bank) * min(1.0, dt * 8)   # lean into turns
         self.thrusting = thrust > 0.05
         self.reversing = thrust < -0.05
         if self.thrusting:
-            self.vel += self.forward * SHIP_THRUST * thrust * dt
+            self.vel += self.forward * SHIP_THRUST * self.thrust_mult * thrust * dt
         elif self.reversing:
-            self.vel += self.forward * SHIP_THRUST * REVERSE_THRUST * thrust * dt
+            self.vel += self.forward * SHIP_THRUST * self.thrust_mult * REVERSE_THRUST * thrust * dt
         self.vel *= SHIP_FRICTION ** dt
-        if self.vel.length() > SHIP_MAX_SPEED:
-            self.vel.scale_to_length(SHIP_MAX_SPEED)
+        top = SHIP_MAX_SPEED * self.speed_mult
+        if self.vel.length() > top:
+            self.vel.scale_to_length(top)
         self.pos += self.vel * dt
         wrap(self.pos)
         self.invulnerable = max(0.0, self.invulnerable - dt)
@@ -1448,6 +1469,8 @@ class Player:
         self.effects = {}               # kind -> seconds left
         self.bank = {k: 0 for k in BANKABLE}   # saved power-ups, kept even when the ship blows up
         self.bank_sel = 0               # index into BANKABLE of the one "use" sets off
+        self.armor = 0                  # hits the armor upgrade can still soak up this life
+        self.armor_timer = 0.0          # seconds until the next armor point recharges
         self.fire_cooldown = 0.0
         self.respawn_timer = 0.0
         self.thrust_sound_timer = 0.0
@@ -1471,12 +1494,15 @@ class Pad:
 
     def axis(self, name):
         if self.std:
-            a = {"lx": pygame.CONTROLLER_AXIS_LEFTX, "lt": pygame.CONTROLLER_AXIS_TRIGGERLEFT,
+            a = {"lx": pygame.CONTROLLER_AXIS_LEFTX, "ly": pygame.CONTROLLER_AXIS_LEFTY,
+                 "lt": pygame.CONTROLLER_AXIS_TRIGGERLEFT,
                  "rt": pygame.CONTROLLER_AXIS_TRIGGERRIGHT}[name]
             return self.dev.get_axis(a) / 32767
         n = self.dev.get_numaxes()
         if name == "lx":
             return self.dev.get_axis(0) if n > 0 else 0.0
+        if name == "ly":
+            return self.dev.get_axis(1) if n > 1 else 0.0
         idx = {"lt": 4, "rt": 5}[name]
         # raw triggers usually rest at -1; map to 0..1
         return (self.dev.get_axis(idx) + 1) / 2 if n > idx else 0.0
@@ -1558,6 +1584,12 @@ class Game:
         self.star_cam = V(0, 0)
         self.high_score = load_high_score()
         self.title_lock = 0.0
+        self.shop_lock = 0.0
+        self.shop_sel = 0
+        self.shop_nav = 0.0
+        self.shop_msg = None
+        self.credits = 0
+        self.upgrades = {k: 0 for k, _, _ in UPGRADES}
         self.new_record = False
         self.time = 0.0
         self.shake = 0.0
@@ -1617,6 +1649,9 @@ class Game:
         self.next_life = EXTRA_LIFE_EVERY
         self.level = 0
         self.level_banner = 0.0
+        self.credits = 0
+        self.upgrades = {k: 0 for k, _, _ in UPGRADES}
+        self.apply_upgrades()
         self.powerup_timer = random.uniform(*POWERUP_EVERY) * 0.6
         self.state = "playing"
         self.next_level()
@@ -1642,6 +1677,8 @@ class Game:
         self.boss_due = 2.5 if boss_level else 0.0
         for pl in self.players:
             pl.ship.invulnerable = max(pl.ship.invulnerable, 1.5)
+            if not pl.out:
+                pl.missiles = max(pl.missiles, self.missile_start())   # missile rack refills
 
     def speed_mult(self):
         return 1.0 + 0.08 * (self.level - 1)
@@ -1669,6 +1706,8 @@ class Game:
         self.sounds.play("die")
         pl.lives -= 1
         pl.respawn_timer = 2.0
+        pl.armor = self.armor_max()              # fresh armor for the next ship
+        pl.armor_timer = 0.0
         keep = pl.effects.get("wingman")
         pl.effects.clear()
         if keep:
@@ -1688,6 +1727,17 @@ class Game:
             self.popup("SHIELD DOWN", ship.pos, ICE)
             self.sounds.play("shield_hit")
             return True
+        if pl.armor > 0:
+            pl.armor -= 1
+            pl.armor_timer = self.armor_recharge()
+            ship.invulnerable = 1.0
+            push = ship.pos - V(source_pos)
+            if push.length() > 0:
+                ship.vel += push.normalize() * 220
+            self.popup("ARMOR HIT", ship.pos, WHITE)
+            self.sounds.play("shield_hit")
+            self.shake = max(self.shake, 0.3)
+            return True
         self.kill_ship(pl)
         return True
 
@@ -1700,15 +1750,19 @@ class Game:
 
     def fire(self, pl):
         fx = pl.effects
-        limit = MAX_BULLETS * (3 if "triple" in fx else 1) * (2 if "rapid" in fx else 1)
+        twin = self.upgrades["guns"] >= 3
+        limit = MAX_BULLETS * (3 if "triple" in fx else 1) * (2 if "rapid" in fx else 1) * (2 if twin else 1)
         mine = sum(1 for b in self.bullets if b.owner is pl)
         if pl.fire_cooldown > 0 or mine >= limit or not pl.ship.alive:
             return
         angles = (-12, 0, 12) if "triple" in fx else (0,)
+        offsets = (-9, 9) if twin else (0,)          # twin cannons: two bolts side by side
         for a in angles:
             f = pl.ship.forward.rotate(a)
-            self.bullets.append(Bullet(pl.ship.pos + f * 52, pl.ship.vel + f * BULLET_SPEED, pl))
-        pl.fire_cooldown = FIRE_DELAY * (0.4 if "rapid" in fx else 1)
+            for off in offsets:
+                start = pl.ship.pos + f * 52 + f.rotate(90) * off
+                self.bullets.append(Bullet(start, pl.ship.vel + f * BULLET_SPEED, pl, self.bullet_life()))
+        pl.fire_cooldown = self.fire_delay() * (0.4 if "rapid" in fx else 1)
         self.sounds.play("shoot")
 
     def fire_missile(self, pl):
@@ -1760,6 +1814,88 @@ class Game:
         self.sounds.play("warp")
         if random.random() < 0.1:         # small chance the jump goes badly
             self.kill_ship(pl)
+
+    # ---------------------------------------------------------- upgrades + hangar
+    def missile_cap(self):
+        return MISSILE_MAX + 2 * self.upgrades["rack"]
+
+    def missile_start(self):
+        return MISSILE_START + self.upgrades["rack"]
+
+    def armor_max(self):
+        return {0: 0, 1: 1, 2: 1, 3: 2}[self.upgrades["armor"]]
+
+    def armor_recharge(self):
+        return 20.0 if self.upgrades["armor"] <= 1 else 10.0
+
+    def fire_delay(self):
+        return FIRE_DELAY * (1 - 0.15 * min(2, self.upgrades["guns"]))
+
+    def bullet_life(self):
+        return BULLET_LIFE * (1 + 0.2 * min(2, self.upgrades["guns"]))
+
+    def apply_upgrades(self):
+        e = self.upgrades["engines"]
+        for pl in self.players:
+            pl.ship.thrust_mult = 1 + 0.2 * e
+            pl.ship.turn_mult = 1 + 0.1 * e
+            pl.ship.speed_mult = 1 + 0.12 * e
+            if pl.armor < self.armor_max():
+                pl.armor = self.armor_max()          # new armor comes fully charged
+            pl.missiles = min(pl.missiles, self.missile_cap())
+
+    def open_shop(self):
+        self.credits += LEVEL_CLEAR_CREDITS
+        self.state = "shop"
+        self.shop_sel = len(UPGRADES)                # LAUNCH is picked to start with
+        for i, (k, _, _) in enumerate(UPGRADES):     # ...unless something is affordable
+            if self.upgrades[k] < UPGRADE_MAX and self.credits >= UPGRADE_COSTS[self.upgrades[k]]:
+                self.shop_sel = i
+                break
+        self.shop_lock = 0.8                         # so a held fire button doesn't buy by accident
+        self.shop_msg = ["LEVEL %d CLEAR   +%d CREDITS" % (self.level, LEVEL_CLEAR_CREDITS), 2.5, ICE]
+        self.bullets = []
+        self.enemy_bullets = []
+        self.powerups = []
+        self.missiles = []
+
+    def shop_move(self, step):
+        if self.state != "shop":
+            return
+        self.shop_sel = (self.shop_sel + step) % (len(UPGRADES) + 1)
+        self.sounds.play("shoot")
+
+    def shop_choose(self):
+        if self.state != "shop" or self.shop_lock > 0:
+            return
+        if self.shop_sel >= len(UPGRADES):
+            self.shop_launch()
+            return
+        key, name, _ = UPGRADES[self.shop_sel]
+        lvl = self.upgrades[key]
+        if lvl >= UPGRADE_MAX:
+            self.shop_msg = [name + " IS MAXED OUT", 1.5, DIM]
+            return
+        cost = UPGRADE_COSTS[lvl]
+        if self.credits < cost:
+            self.shop_msg = ["NEED %d MORE CREDITS" % (cost - self.credits), 1.5, DIM]
+            return
+        self.credits -= cost
+        self.upgrades[key] = lvl + 1
+        self.apply_upgrades()
+        if key == "rack":
+            for pl in self.players:
+                if not pl.out:
+                    pl.missiles = max(pl.missiles, self.missile_start())
+        self.shop_msg = ["%s UPGRADED TO LEVEL %d" % (name, lvl + 1), 2.0, WHITE]
+        self.sounds.play("life")
+
+    def shop_launch(self):
+        if self.state != "shop" or self.shop_lock > 0:
+            return
+        self.state = "playing"
+        self.sounds.play("warp")
+        self.next_level()
 
     def game_over(self):
         self.state = "gameover"
@@ -1820,7 +1956,7 @@ class Game:
                 self.popup("PLAYER %d IS BACK!" % (partner.idx + 1), pos + V(0, 30), partner.color)
             self.sounds.play("life")
         elif kind == "missiles":
-            pl.missiles = min(MISSILE_MAX, pl.missiles + 3)
+            pl.missiles = min(self.missile_cap(), pl.missiles + 3)
         elif kind == "wingman":
             if pl.wingman is None:
                 side = 1 if not any(p.wingman and p.wingman.side == 1 for p in self.players) else -1
@@ -1838,6 +1974,7 @@ class Game:
 
     def break_rock(self, r, new_rocks):
         self.add_score(ROCK_POINTS[r.size])
+        self.credits += ROCK_CREDITS[r.size]
         self.explode(r.pos, 8 + r.size * 6)
         self.shake = max(self.shake, 0.08 * r.size)
         self.sounds.play("bang_big" if r.size == 3 else "bang_small")
@@ -1855,6 +1992,8 @@ class Game:
         self.sounds.play("boss_hit")
         if b.hp <= 0:
             self.add_score(BOSS_POINTS + 500 * (b.n - 1))
+            self.credits += BOSS_CREDITS
+            self.popup("+%d CREDITS" % BOSS_CREDITS, b.pos + V(0, 30), ICE)
             self.popup("MOTHERSHIP DOWN  +%d" % (BOSS_POINTS + 500 * (b.n - 1)), b.pos, WHITE)
             for _ in range(3):
                 self.explode(b.pos + V(random.uniform(-40, 40), random.uniform(-15, 15)), 50)
@@ -1951,6 +2090,15 @@ class Game:
                     self.cycle_bank(pl)
             elif name == "start":
                 self.state = "paused"
+        elif self.state == "shop":
+            if name == "a":
+                self.shop_choose()
+            elif name in ("start", "b"):
+                self.shop_launch()
+            elif name == "up":
+                self.shop_move(-1)
+            elif name == "down":
+                self.shop_move(1)
         elif self.state == "paused":
             if name in ("start", "a"):
                 self.state = "playing"
@@ -1981,6 +2129,15 @@ class Game:
                 return False
             if e.key in (pygame.K_F11, pygame.K_f):
                 pygame.display.toggle_fullscreen()
+            elif self.state == "shop":
+                if e.key in (pygame.K_UP, pygame.K_w):
+                    self.shop_move(-1)
+                elif e.key in (pygame.K_DOWN, pygame.K_s):
+                    self.shop_move(1)
+                elif e.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_KP_ENTER, pygame.K_SLASH):
+                    self.shop_choose()
+                elif e.key == pygame.K_TAB:
+                    self.shop_launch()
             elif self.state in ("title", "gameover") and e.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_1):
                 self.new_game(False if (self.state == "title" or e.key == pygame.K_1) else None)
             elif self.state in ("title", "gameover") and e.key == pygame.K_2:
@@ -2010,12 +2167,15 @@ class Game:
                      pygame.CONTROLLER_BUTTON_Y: "y", pygame.CONTROLLER_BUTTON_X: "x",
                      pygame.CONTROLLER_BUTTON_LEFTSHOULDER: "lb",
                      pygame.CONTROLLER_BUTTON_RIGHTSHOULDER: "rb",
-                     pygame.CONTROLLER_BUTTON_BACK: "back", pygame.CONTROLLER_BUTTON_START: "start"}
+                     pygame.CONTROLLER_BUTTON_BACK: "back", pygame.CONTROLLER_BUTTON_START: "start",
+                     pygame.CONTROLLER_BUTTON_DPAD_UP: "up", pygame.CONTROLLER_BUTTON_DPAD_DOWN: "down"}
             if any(p.std for p in self.pads):
                 return self.pad_action(names.get(e.button), getattr(e, "instance_id", None))
         if e.type == pygame.JOYBUTTONDOWN and self.pads and not any(p.std for p in self.pads):
             names = {0: "a", 1: "b", 2: "x", 3: "y", 4: "lb", 5: "rb", 6: "back", 7: "start"}
             return self.pad_action(names.get(e.button), getattr(e, "instance_id", None))
+        if e.type == pygame.JOYHATMOTION and self.state == "shop" and e.value[1]:
+            self.shop_move(-1 if e.value[1] > 0 else 1)
         return True
 
     # ---------------------------------------------------------- update
@@ -2034,6 +2194,20 @@ class Game:
         self.title_lock = max(0.0, self.title_lock - dt)
         if self.state == "paused":
             return
+        if self.state == "shop":
+            self.shop_lock = max(0.0, self.shop_lock - dt)
+            if self.shop_msg:
+                self.shop_msg[1] -= dt
+                if self.shop_msg[1] <= 0:
+                    self.shop_msg = None
+            self.shop_nav = max(0.0, self.shop_nav - dt)
+            y = sum(p.axis("ly") for p in self.pads) if self.pads else 0.0
+            if abs(y) > 0.5 and self.shop_nav <= 0:
+                self.shop_move(1 if y > 0 else -1)
+                self.shop_nav = 0.25
+            elif abs(y) < 0.3:
+                self.shop_nav = 0.0
+            return
         for r in self.rocks:
             r.update(dt)
         if self.state != "playing":
@@ -2044,6 +2218,12 @@ class Game:
         # ships
         for pl in self.players:
             pl.fire_cooldown = max(0.0, pl.fire_cooldown - dt)
+            if pl.armor < self.armor_max() and pl.ship.alive:
+                pl.armor_timer -= dt
+                if pl.armor_timer <= 0:
+                    pl.armor += 1
+                    pl.armor_timer = self.armor_recharge()
+                    self.popup("ARMOR READY", pl.ship.pos, ICE)
             for k in list(pl.effects):
                 pl.effects[k] -= dt
                 if pl.effects[k] <= 0:
@@ -2135,7 +2315,7 @@ class Game:
         self.update_bonuses(dt)
 
         if not self.rocks and not self.boss and self.boss_due <= 0:
-            self.next_level()
+            self.open_shop()
 
     def update_boss(self, dt):
         if self.boss_due > 0:
@@ -2145,7 +2325,7 @@ class Game:
                 self.popup("WARNING  MOTHERSHIP", V(WIDTH / 2, HEIGHT / 2 - 60), ICE)
                 for pl in self.players:
                     if not pl.out:
-                        pl.missiles = min(MISSILE_MAX, pl.missiles + 2)
+                        pl.missiles = min(self.missile_cap(), pl.missiles + 2)
                         self.popup("MISSILES +2", pl.ship.pos, WHITE)
                 self.sounds.play("boss_alarm")
         b = self.boss
@@ -2335,6 +2515,59 @@ class Game:
                 self.text(self.font_small, f"  {BANK_NAMES[kind]} x{n}" if anchor == "left" else f"{BANK_NAMES[kind]} x{n}  ",
                           tuple(int(v * 0.6) for v in color), (x, y), 2, anchor=anchor)
             y += 24
+
+    def armor_pips(self, pl, x, y, direction):
+        """Little armor plates next to the lives: solid = ready, outline = recharging."""
+        for i in range(self.armor_max()):
+            cx = x + direction * i * 20
+            box = (cx - 7, y - 8, 14, 16)
+            if i < pl.armor:
+                pygame.draw.rect(self.canvas, ICE, box, border_radius=3)
+            else:
+                pygame.draw.rect(self.canvas, DIM, box, 1, border_radius=3)
+
+    def draw_shop(self):
+        """The hangar between levels: buy upgrades, then launch."""
+        panel = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        panel.fill((2, 6, 18, 200))
+        self.canvas.blit(panel, (0, 0))
+        cx = SCREEN_W / 2
+        self.text(self.font_big, "HANGAR", WHITE, (cx, 95), 10)
+        self.text(self.font, f"CREDITS  {self.credits}", ICE, (cx, 165), 4)
+        top, row_h = 225, 74
+        w = 820
+        x0 = cx - w / 2
+        for i, (key, name, perks) in enumerate(UPGRADES):
+            y = top + i * row_h
+            lvl = self.upgrades[key]
+            sel = i == self.shop_sel
+            maxed = lvl >= UPGRADE_MAX
+            cost = None if maxed else UPGRADE_COSTS[lvl]
+            can = cost is not None and self.credits >= cost
+            box = (x0, y - 28, w, row_h - 10)
+            pygame.draw.rect(self.canvas, (6, 18, 46) if sel else (3, 9, 26), box, border_radius=8)
+            pygame.draw.rect(self.canvas, self.pulse(ICE) if sel else (20, 45, 95), box, 2, border_radius=8)
+            self.text(self.font, name, WHITE if sel else ICE, (x0 + 24, y - 6), 3, anchor="left")
+            for p in range(UPGRADE_MAX):                 # level pips
+                r = (x0 + 330 + p * 30, y - 16, 22, 20)
+                if p < lvl:
+                    pygame.draw.rect(self.canvas, BLUE, r, border_radius=4)
+                pygame.draw.rect(self.canvas, ICE, r, 1, border_radius=4)
+            info = "MAXED OUT" if maxed else "NEXT: " + perks[lvl]
+            self.text(self.font_small, info, DIM if maxed else (ICE if sel else DIM), (x0 + 24, y + 22), 2, anchor="left")
+            if not maxed:
+                self.text(self.font, f"{cost}", (WHITE if can else DIM), (x0 + w - 24, y - 6), 3, anchor="right")
+                self.text(self.font_small, "CREDITS", DIM, (x0 + w - 24, y + 22), 2, anchor="right")
+        y = top + len(UPGRADES) * row_h
+        sel = self.shop_sel >= len(UPGRADES)
+        box = (cx - 200, y - 26, 400, 52)
+        pygame.draw.rect(self.canvas, (6, 18, 46) if sel else (3, 9, 26), box, border_radius=8)
+        pygame.draw.rect(self.canvas, self.pulse(WHITE) if sel else (20, 45, 95), box, 2, border_radius=8)
+        self.text(self.font, f"LAUNCH  LEVEL {self.level + 1}", WHITE if sel else ICE, (cx, y), 4)
+        if self.shop_msg:
+            self.text(self.font_small, self.shop_msg[0], self.shop_msg[2], (cx, y + 52), 3)
+        self.text(self.font_small, "UP / DOWN  PICK      ENTER / SPACE / A  BUY      TAB / START / B  LAUNCH",
+                  DIM, (cx, SCREEN_H - 30), 3)
 
     def mini_ship(self, cx, cy, color):
         pts = [(cx, cy - 11), (cx - 8, cy + 9), (cx, cy + 5), (cx + 8, cy + 9)]
@@ -2538,16 +2771,18 @@ class Game:
         hi_col = ICE if self.new_record and int(self.time * 3) % 2 == 0 else DIM
         if self.split:
             self.text(self.font, f"{self.score:06d}", WHITE, (SCREEN_W / 2, 36), 4)
-            self.text(self.font_small, f"HI {self.high_score:06d}   LEVEL {self.level:02d}", hi_col,
+            self.text(self.font_small, f"HI {self.high_score:06d}   LEVEL {self.level:02d}   CR {self.credits}", hi_col,
                       (SCREEN_W / 2, 66), 2)
         else:
             self.text(self.font, f"{self.score:06d}", WHITE, (24, 40), 4, anchor="left")
             self.text(self.font_small, f"HI  {self.high_score:06d}", hi_col, (SCREEN_W / 2, 38), 3)
+            self.text(self.font_small, f"CREDITS  {self.credits}", ICE, (SCREEN_W / 2, 64), 3)
             self.text(self.font_small, f"LEVEL  {self.level:02d}", ICE, (SCREEN_W - 24, 38), 3, anchor="right")
         p1 = self.players[0]
         lives_y = 40 if self.split else 84
         for i in range(max(0, p1.lives)):
             self.mini_ship(36 + i * 26, lives_y, p1.color)
+        self.armor_pips(p1, 36 + max(0, p1.lives) * 26 + 8, lives_y, 1)
         self.missile_row(p1, 30, lives_y + 26, 1)
         self.bank_list(p1, 24, lives_y + 56, "left")
         self.draw_effects(p1)
@@ -2555,6 +2790,7 @@ class Game:
             p2 = self.players[1]
             for i in range(max(0, p2.lives)):
                 self.mini_ship(SCREEN_W - 36 - i * 26, lives_y, p2.color)
+            self.armor_pips(p2, SCREEN_W - 36 - max(0, p2.lives) * 26 - 8, lives_y, -1)
             self.missile_row(p2, SCREEN_W - 30, lives_y + 26, -1)
             self.bank_list(p2, SCREEN_W - 24, lives_y + 56, "right")
             self.draw_effects(p2, right=True)
@@ -2569,6 +2805,8 @@ class Game:
             k = min(1.0, self.level_banner)
             c = tuple(int(v * k) for v in WHITE)
             self.text(self.font_big, f"LEVEL {self.level}", c, (SCREEN_W / 2, SCREEN_H / 2 - 130), 10)
+        if self.state == "shop":
+            self.draw_shop()
         if self.state == "paused":
             self.text(self.font_big, "PAUSED", WHITE, (SCREEN_W / 2, SCREEN_H / 2), 12)
             self.text(self.font_small, "P OR MENU  RESUME      ESC OR VIEW  QUIT", DIM, (SCREEN_W / 2, SCREEN_H / 2 + 70), 3)
