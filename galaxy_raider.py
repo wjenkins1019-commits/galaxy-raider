@@ -6,11 +6,17 @@ Run:            python galaxy_raider.py
 
 On the title screen:  ENTER / controller A = 1 player,  2 / controller Y = 2 players (co-op)
 
-Keyboard, 1 player:   arrows or WASD move, Space fire, Shift hyperspace
-Keyboard, 2 players:  P1 = WASD, Space fire, Left Shift hyperspace
-                      P2 = arrows, Enter or / fire, Right Shift hyperspace
+Keyboard, 1 player:   arrows or WASD move, Space fire, Shift hyperspace,
+                      R use a saved power-up, Q switch which one
+Keyboard, 2 players:  P1 = WASD, Space fire, Left Shift hyperspace, R use saved, Q switch
+                      P2 = arrows, Enter or / fire, Right Shift hyperspace, L use saved, K switch
 Xbox controllers:     left stick steers, LEFT trigger = forward, RIGHT trigger = reverse,
-                      A fire, B hyperspace, Menu pause, then View to quit.
+                      A fire, B hyperspace, Y use saved power-up, LB switch,
+                      Menu pause, then View to quit.
+
+Power-up bank: shield, triple shot, rapid fire, nova blast and wingman pickups are
+saved (up to 4 of each) instead of firing off straight away. Press use to set one
+off whenever you like; a fresh pickup is selected, so one press uses it right away.
                       Controller 1 is player 1, controller 2 is player 2.
 Anytime: P pause, F11 or F fullscreen, Esc quit.
 
@@ -1031,6 +1037,9 @@ EFFECT_LENGTH = {"wingman": WINGMAN_DURATION}
 POWERUP_LIFETIME = 11.0            # how long a pickup floats before vanishing
 POWERUP_EVERY = (14.0, 24.0)       # seconds between floating pickups
 POWERUP_DROP_CHANCE = 0.05         # chance a small rock drops one
+BANKABLE = ("shield", "triple", "rapid", "nova", "wingman")   # pickups you can save for later
+BANK_MAX = 4                        # how many of each you can hold
+BANK_NAMES = {"shield": "SHIELD", "triple": "TRIPLE", "rapid": "RAPID", "nova": "NOVA", "wingman": "WINGMAN"}
 
 
 class PowerUp:
@@ -1437,6 +1446,8 @@ class Player:
         self.missiles = MISSILE_START
         self.wingman = None
         self.effects = {}               # kind -> seconds left
+        self.bank = {k: 0 for k in BANKABLE}   # saved power-ups, kept even when the ship blows up
+        self.bank_sel = 0               # index into BANKABLE of the one "use" sets off
         self.fire_cooldown = 0.0
         self.respawn_timer = 0.0
         self.thrust_sound_timer = 0.0
@@ -1760,33 +1771,70 @@ class Game:
 
     def collect(self, pu, pl):
         label = POWERUP_KINDS[pu.kind][1]
-        self.popup(label, pu.pos, pu.color)
         self.explode(pu.pos, 25, pu.color)
         self.sounds.play("pickup")
-        if pu.kind == "life":
+        if pu.kind in BANKABLE and pl.bank[pu.kind] < BANK_MAX:
+            pl.bank[pu.kind] += 1
+            pl.bank_sel = BANKABLE.index(pu.kind)     # newest pickup is ready: one press uses it
+            self.popup(f"{label} SAVED  x{pl.bank[pu.kind]}", pu.pos, pu.color)
+            return
+        self.popup(label, pu.pos, pu.color)            # bank full (or not bankable): use it now
+        self.activate(pu.kind, pl, pu.pos)
+
+    def use_banked(self, pl):
+        if self.state != "playing" or not pl.ship.alive:
+            return
+        kind = BANKABLE[pl.bank_sel]
+        if pl.bank[kind] <= 0:
+            self.cycle_bank(pl, quiet=True)
+            kind = BANKABLE[pl.bank_sel]
+            if pl.bank[kind] <= 0:
+                self.popup("NOTHING SAVED", pl.ship.pos, DIM)
+                return
+        pl.bank[kind] -= 1
+        self.popup(POWERUP_KINDS[kind][1], pl.ship.pos, POWERUP_KINDS[kind][2])
+        self.sounds.play("pickup")
+        self.activate(kind, pl, pl.ship.pos)
+        if pl.bank[kind] <= 0:
+            self.cycle_bank(pl, quiet=True)
+
+    def cycle_bank(self, pl, quiet=False):
+        """Select the next saved power-up that you actually have."""
+        for step in range(1, len(BANKABLE) + 1):
+            i = (pl.bank_sel + step) % len(BANKABLE)
+            if pl.bank[BANKABLE[i]] > 0:
+                pl.bank_sel = i
+                return
+        if not quiet and pl.ship.alive:
+            self.popup("NOTHING SAVED", pl.ship.pos, DIM)
+
+    def activate(self, kind, pl, pos):
+        pos = V(pos)
+        if kind == "life":
             # in co-op, an extra life brings a knocked-out partner back first
             partner = next((p for p in self.players if p is not pl and p.out), None)
             target = partner or pl
             target.lives += 1
             if partner:
                 partner.respawn_timer = 0.5
-                self.popup("PLAYER %d IS BACK!" % (partner.idx + 1), pu.pos + V(0, 30), partner.color)
+                self.popup("PLAYER %d IS BACK!" % (partner.idx + 1), pos + V(0, 30), partner.color)
             self.sounds.play("life")
-        elif pu.kind == "missiles":
+        elif kind == "missiles":
             pl.missiles = min(MISSILE_MAX, pl.missiles + 3)
-        elif pu.kind == "wingman":
+        elif kind == "wingman":
             if pl.wingman is None:
                 side = 1 if not any(p.wingman and p.wingman.side == 1 for p in self.players) else -1
                 pl.wingman = Wingman(pl, side)
                 self.explode(pl.wingman.ship.pos, 20, CYAN)
-            pl.effects["wingman"] = WINGMAN_DURATION
-        elif pu.kind == "nova":
-            centre = pl.ship.pos if pl.ship.alive else pu.pos
+            pl.effects["wingman"] = pl.effects.get("wingman", 0) + WINGMAN_DURATION
+        elif kind == "nova":
+            centre = pl.ship.pos if pl.ship.alive else pos
             self.novas.append([V(centre), 0.0, set()])
             self.shake = max(self.shake, 0.4)
             self.sounds.play("nova")
         else:
-            pl.effects[pu.kind] = POWERUP_DURATION
+            # using one while it's already running adds more time (up to 3 in a row)
+            pl.effects[kind] = min(pl.effects.get(kind, 0) + POWERUP_DURATION, POWERUP_DURATION * 3)
 
     def break_rock(self, r, new_rocks):
         self.add_score(ROCK_POINTS[r.size])
@@ -1893,6 +1941,14 @@ class Game:
                 pl = self.player_for_pad(instance_id)
                 if pl:
                     self.fire_missile(pl)
+            elif name == "y":
+                pl = self.player_for_pad(instance_id)
+                if pl:
+                    self.use_banked(pl)
+            elif name == "lb":
+                pl = self.player_for_pad(instance_id)
+                if pl:
+                    self.cycle_bank(pl)
             elif name == "start":
                 self.state = "paused"
         elif self.state == "paused":
@@ -1940,6 +1996,10 @@ class Game:
                     self.fire_missile(self.players[0 if e.key == pygame.K_e else 1])
                 else:
                     self.fire_missile(self.players[0])
+            elif self.state == "playing" and e.key in (pygame.K_r, pygame.K_l):
+                self.use_banked(self.players[1 if self.two_player and e.key == pygame.K_l else 0])
+            elif self.state == "playing" and e.key in (pygame.K_q, pygame.K_k):
+                self.cycle_bank(self.players[1 if self.two_player and e.key == pygame.K_k else 0])
             elif self.state == "playing" and e.key in (pygame.K_LSHIFT, pygame.K_RSHIFT):
                 if self.two_player:
                     self.hyperspace(self.players[0 if e.key == pygame.K_LSHIFT else 1])
@@ -2259,6 +2319,23 @@ class Game:
             pygame.draw.polygon(self.canvas, WHITE, [(cx, y - 8), (cx + 3, y - 3), (cx + 3, y + 6), (cx - 3, y + 6), (cx - 3, y - 3)])
             pygame.draw.line(self.canvas, BLUE, (cx, y + 7), (cx, y + 11), 2)
 
+    def bank_list(self, pl, x, y, anchor):
+        """Saved power-ups under the missiles; the one 'use' will set off is marked."""
+        if pl.out:
+            return
+        for i, kind in enumerate(BANKABLE):
+            n = pl.bank[kind]
+            if n <= 0:
+                continue
+            color = POWERUP_KINDS[kind][2]
+            if i == pl.bank_sel:
+                msg = f"> {BANK_NAMES[kind]} x{n}" if anchor == "left" else f"{BANK_NAMES[kind]} x{n} <"
+                self.text(self.font_small, msg, self.pulse(color) if int(self.time * 2) % 2 else color, (x, y), 2, anchor=anchor)
+            else:
+                self.text(self.font_small, f"  {BANK_NAMES[kind]} x{n}" if anchor == "left" else f"{BANK_NAMES[kind]} x{n}  ",
+                          tuple(int(v * 0.6) for v in color), (x, y), 2, anchor=anchor)
+            y += 24
+
     def mini_ship(self, cx, cy, color):
         pts = [(cx, cy - 11), (cx - 8, cy + 9), (cx, cy + 5), (cx + 8, cy + 9)]
         pygame.draw.polygon(self.canvas, DEEP, pts)
@@ -2452,6 +2529,8 @@ class Game:
                       (SCREEN_W / 2, SCREEN_H - 85), 3)
             self.text(self.font_small, "STICK STEER   LT FORWARD   RT REVERSE   A FIRE   X/RB MISSILE   B HYPERSPACE   MENU PAUSE",
                       DIM, (SCREEN_W / 2, SCREEN_H - 50), 3)
+            self.text(self.font_small, "SAVED POWER-UPS   R/Y USE   Q/LB SWITCH   P2: L USE  K SWITCH",
+                      DIM, (SCREEN_W / 2, SCREEN_H - 22), 2)
             self.present()
             return
 
@@ -2470,12 +2549,14 @@ class Game:
         for i in range(max(0, p1.lives)):
             self.mini_ship(36 + i * 26, lives_y, p1.color)
         self.missile_row(p1, 30, lives_y + 26, 1)
+        self.bank_list(p1, 24, lives_y + 56, "left")
         self.draw_effects(p1)
         if self.two_player:
             p2 = self.players[1]
             for i in range(max(0, p2.lives)):
                 self.mini_ship(SCREEN_W - 36 - i * 26, lives_y, p2.color)
             self.missile_row(p2, SCREEN_W - 30, lives_y + 26, -1)
+            self.bank_list(p2, SCREEN_W - 24, lives_y + 56, "right")
             self.draw_effects(p2, right=True)
             for pl, x, anchor in ((p1, 24, "left"), (p2, SCREEN_W - 24, "right")):
                 if pl.out:
